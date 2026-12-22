@@ -181,6 +181,53 @@ function openConfirm(title, body, confirmLabel, onYes)
   document.body.appendChild(back);
 }
 
+// Close button (X) preference: "tray", "quit", or "ask" until the user has picked one.
+function closeMode()
+{
+  try { return localStorage.getItem("td-close") || "ask"; } catch (e) { return "ask"; }
+}
+
+// Pushes the preference to Rust, which handles the X. With now, it is also carried out right away.
+function applyCloseMode(now)
+{
+  const mode = closeMode();
+  document.querySelectorAll("#closeSeg button").forEach((b) => b.classList.toggle("on", b.dataset.closeOpt === mode));
+  const c = window.__TAURI__ && window.__TAURI__.core;
+  if (c) c.invoke("set_close_mode", { mode: mode, now: !!now });
+}
+function setCloseMode(mode, now)
+{
+  try { localStorage.setItem("td-close", mode); } catch (e) {}
+  applyCloseMode(now);
+}
+
+// First click on X: asks what it should do from now on. Dismissing it keeps the window open.
+let closeAskEl = null;
+function openCloseAsk()
+{
+  if (closeAskEl && closeAskEl.isConnected) return;
+  const back = document.createElement("div");
+  closeAskEl = back;
+  back.className = "picker-back";
+  back.addEventListener("pointerdown", (e) => { if (e.target === back) back.remove(); });
+  const box = document.createElement("div");
+  box.className = "picker npl-modal";
+  box.innerHTML = `<header><h3>Keep playing in the background?</h3>
+    <button class="picker-x" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+    <div class="npl-body">
+      <p style="margin:0;color:var(--text-dim)">Choose what the X button does. Hiding to the tray keeps the music playing, quitting stops it. You can change this later in Settings.</p>
+      <div class="npl-actions">
+        <button class="close-quit">Quit TuneDeck</button>
+        <button class="npl-create">Hide to tray</button>
+      </div>
+    </div>`;
+  box.querySelector(".picker-x").addEventListener("click", () => back.remove());
+  box.querySelector(".close-quit").addEventListener("click", () => { back.remove(); setCloseMode("quit", true); });
+  box.querySelector(".npl-create").addEventListener("click", () => { back.remove(); setCloseMode("tray", true); });
+  back.appendChild(box);
+  document.body.appendChild(back);
+}
+
 // account / channel switcher (TuneDeck's own UI, fed by the ytm-accounts event)
 let accountsRequested = false;   // gate: open the picker on the next ytm-accounts, not on every emit
 function openAccountPicker(list)
@@ -1587,6 +1634,7 @@ function listenToEngine()
   const ev = window.__TAURI__ && window.__TAURI__.event;
   if (!ev) return;                          // running outside Tauri (plain browser preview)
   ev.listen("ytm-state", (e) => { updateNowPlaying(e.payload); dispatchJsTrack(e.payload); });
+  ev.listen("close-ask", openCloseAsk);
   ev.listen("ytm-feed", (e) => applyFeed(e.payload));
   ev.listen("ytm-playlists", (e) =>
   {
@@ -1754,6 +1802,10 @@ function wireControls()
       try { localStorage.setItem("td-theme", t); } catch (e) {}
       applyTheme(t);
     }));
+
+  document.querySelectorAll("#closeSeg button").forEach((b) =>
+    b.addEventListener("click", () => setCloseMode(b.dataset.closeOpt)));
+  applyCloseMode();
 
   // Account menu: hovering or clicking the avatar reveals one action - Log in when signed
   // out, Log out when signed in. No account controls in Settings.

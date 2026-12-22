@@ -1,4 +1,4 @@
-use tauri::{Listener, Manager};
+use tauri::{Emitter, Listener, Manager};
 mod serial;
 mod plugins;
 
@@ -8,6 +8,82 @@ struct SerialSel(std::sync::Arc<std::sync::Mutex<Option<String>>>);
 struct SerialOpts(std::sync::Arc<std::sync::Mutex<serial::Opts>>);
 // The plugin host (registered plugins + enabled state + config), shared with the event dispatcher.
 struct PluginState(std::sync::Arc<std::sync::Mutex<plugins::PluginHost>>);
+// What the main window's X does: "quit", "tray", or "ask" until the user has picked one.
+struct CloseMode(std::sync::Mutex<String>);
+
+// Stores the X preference (the UI persists it). With `now`, also carries it out right away.
+#[tauri::command]
+fn set_close_mode(app: tauri::AppHandle, state: tauri::State<CloseMode>, mode: String, now: bool)
+{
+    if let Ok(mut g) = state.0.lock() { *g = mode.clone(); }
+    if !now { return; }
+    match mode.as_str()
+    {
+        "quit" => app.exit(0),
+        "tray" => { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
+        _ => {}
+    }
+}
+
+// Brings the main window back from the tray or the taskbar.
+#[cfg(desktop)]
+fn show_main(app: &tauri::AppHandle)
+{
+    if let Some(w) = app.get_webview_window("main")
+    {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+// Applies the X preference to the main window. The hidden engine window outlives a plain close and
+// keeps playing, so quitting has to end the whole app.
+#[cfg(desktop)]
+fn handle_main_close(app: &tauri::AppHandle, api: &tauri::CloseRequestApi)
+{
+    api.prevent_close();
+    let mode = app.state::<CloseMode>().0.lock().map(|g| g.clone()).unwrap_or_default();
+    match mode.as_str()
+    {
+        "quit" => app.exit(0),
+        "tray" => { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
+        _ => { let _ = app.emit_to("main", "close-ask", ()); }
+    }
+}
+
+// Tray icon: a left click or "Show TuneDeck" restores the window, "Quit" ends the app.
+#[cfg(desktop)]
+fn build_tray(app: &tauri::App) -> tauri::Result<()>
+{
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_i = MenuItemBuilder::with_id("show", "Show TuneDeck").build(app)?;
+    let quit_i = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+    let menu = MenuBuilder::new(app).item(&show_i).separator().item(&quit_i).build()?;
+
+    let mut tray = TrayIconBuilder::with_id("tray")
+        .tooltip("TuneDeck")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref()
+        {
+            "show" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event|
+        {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event
+            {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
+    tray.build(app)?;
+    Ok(())
+}
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -433,12 +509,26 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder
+            // First, so a second launch only raises the running (possibly hidden) window and exits.
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
             .plugin(tauri_plugin_window_state::Builder::default().with_denylist(&["ytm"]).build())
             .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_updater::Builder::new().build());
     }
     builder
+        .manage(CloseMode(std::sync::Mutex::new("ask".into())))
+        .on_window_event(|window, event|
+        {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                if window.label() == "main" { handle_main_close(window.app_handle(), api); }
+            }
+        })
         .setup(|app| {
+            #[cfg(desktop)]
+            build_tray(app)?;
+
             // Plugin host first, so enabled plugins' engine scripts can be injected into the engine.
             let serial_enabled = std::sync::Arc::new(std::sync::Mutex::new(true));
             let mut host = plugins::PluginHost::new();
@@ -568,7 +658,7 @@ pub fn run() {
             list_serial_ports, set_serial_port, set_serial_opts,
             plugin_set_enabled, plugins_manifest, plugin_set_config,
             js_plugins_list, js_plugins_dir, plugin_inject_engine, plugin_http, is_demo,
-            sign_in, load_accounts, switch_to, sign_out])
+            sign_in, load_accounts, switch_to, sign_out, set_close_mode])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
