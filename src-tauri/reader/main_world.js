@@ -1290,10 +1290,19 @@
     if (el) el.querySelector("#play-button")?.click();
   };
 
-  // Opens the i-th queue row's ... menu and clicks the item whose text matches rx.
+  // Recognizes a queue menu item by its endpoint, since its label follows the account's language.
+  function isQueueItem(it, action)
+  {
+    const ep = it.data?.serviceEndpoint;
+    if (action === "remove") return !!ep?.removeFromQueueEndpoint;
+    const pos = ep?.queueAddEndpoint?.queueInsertPosition;
+    return pos === (action === "playnext" ? "INSERT_AFTER_CURRENT_VIDEO" : "INSERT_AT_END");
+  }
+
+  // Opens the i-th queue row's ... menu and clicks the item for action (playnext, addqueue, remove).
   // The popup renders into a shared container elsewhere in the DOM, hence the wait + global search.
   // This is how YTM natively adds/removes queue items (proven: Add to queue hits get_queue).
-  async function queueMenuClick(index, rx)
+  async function queueMenuClick(index, action)
   {
     const el = queueRows()[index];
     if (!el) return;
@@ -1303,13 +1312,9 @@
     if (!btn) return;
     btn.click();
     await new Promise((r) => setTimeout(r, 200));   // let the popup mount
-    const items = document.querySelectorAll(
-      "ytmusic-menu-popup-renderer ytmusic-menu-service-item-renderer, ytmusic-menu-popup-renderer ytmusic-menu-navigation-item-renderer, ytmusic-menu-popup-renderer tp-yt-paper-item"
-    );
-    for (const it of items)
-    {
-      if (rx.test(it.textContent || "")) { it.click(); return; }
-    }
+    const it = [...document.querySelectorAll("ytmusic-menu-popup-renderer ytmusic-menu-service-item-renderer")].find((x) => isQueueItem(x, action));
+    if (it) it.click();
+    else tdDiag("queue menu: no item for", action);
   }
   // "Move to next": native Play next adds a copy after the current track, so the ORIGINAL is
   // then removed - the row with the same videoId that is neither the current nor the new copy.
@@ -1317,19 +1322,19 @@
   {
     const vid = queueRows()[index]?.data?.videoId;
     if (!vid) return;
-    await queueMenuClick(index, /play next/i);
+    await queueMenuClick(index, "playnext");
     await new Promise((r) => setTimeout(r, 900));   // wait for the async get_queue insert
     const now = queueRows();
     const cur = now.findIndex((el) => el.hasAttribute("selected"));
     const target = now.findIndex((el, i) => el?.data?.videoId === vid && i !== cur && i !== cur + 1);
-    if (target >= 0) await queueMenuClick(target, /remove from queue/i);
+    if (target >= 0) await queueMenuClick(target, "remove");
   }
-  window.__tunedeckQueueRemove = (index) => queueMenuClick(index, /remove from queue/i);
+  window.__tunedeckQueueRemove = (index) => queueMenuClick(index, "remove");
   window.__tunedeckQueueMenu = (index, action) =>
     action === "move"     ? queuePlayNextMove(index)
-  : action === "playnext" ? queueMenuClick(index, /play next/i)
-  : action === "addqueue" ? queueMenuClick(index, /add to queue/i)
-  :                         queueMenuClick(index, /remove from queue/i);
+  : action === "playnext" ? queueMenuClick(index, "playnext")
+  : action === "addqueue" ? queueMenuClick(index, "addqueue")
+  :                         queueMenuClick(index, "remove");
 
   // Adds an arbitrary videoId (e.g. a feed item with no queue row) to the queue by reusing a
   // rendered "Add to queue"/"Play next" menu item with its target videoId swapped, then clicking
@@ -1344,9 +1349,8 @@
     if (!btn) return;
     btn.click();
     await new Promise((r) => setTimeout(r, 220));
-    const rx = action === "playnext" ? /play next/i : /add to queue/i;
-    const it = [...document.querySelectorAll("ytmusic-menu-popup-renderer ytmusic-menu-service-item-renderer")].find((x) => rx.test(x.textContent || ""));
-    if (!it) return;
+    const it = [...document.querySelectorAll("ytmusic-menu-popup-renderer ytmusic-menu-service-item-renderer")].find((x) => isQueueItem(x, action));
+    if (!it) { tdDiag("queue add: no menu item for", action); return; }
     try
     {
       const tgt = it.data.serviceEndpoint.queueAddEndpoint.queueTarget;

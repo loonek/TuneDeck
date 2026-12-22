@@ -29,6 +29,9 @@ you care about and ignore the rest.
 3. If the device sends no `sub` within **1 second**, the host sends **everything** (default
    profile). So the reference TuneFrame firmware works with or without answering the handshake.
 4. The handshake re-runs on every reconnect.
+5. Auto-detect (an Espressif USB VID) only keeps a port whose device answers with `sub`; a silent
+   one is released and not probed again for 60 s. A device that never answers must be picked
+   manually in Settings, where the default profile applies.
 
 A minimal device needs no handshake code at all: just parse the frames it cares about.
 

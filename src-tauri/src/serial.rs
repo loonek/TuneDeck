@@ -53,19 +53,23 @@ impl Default for Profile
     }
 }
 
-// Auto-detects an Espressif board by USB VID (TuneFrame's default identity).
-pub fn find_board() -> Option<String>
+// Auto-detects an Espressif board by USB VID (TuneFrame's default identity), skipping ports that
+// recently failed the handshake.
+pub fn find_board(skip: &[String]) -> Option<String>
 {
     let ports = serialport::available_ports().ok()?;
     for p in ports
     {
         if let serialport::SerialPortType::UsbPort(info) = p.port_type
         {
-            if info.vid == 0x303A { return Some(p.port_name); }
+            if info.vid == 0x303A && !skip.contains(&p.port_name) { return Some(p.port_name); }
         }
     }
     None
 }
+
+// How long an auto-detected port that did not answer the handshake is left alone.
+const PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 
 // Lists all serial ports as (name, human label) for the UI picker.
 pub fn list_ports() -> Vec<(String, String)>
@@ -100,6 +104,7 @@ pub fn start(rx: Receiver<Msg>, selected: Arc<Mutex<Option<String>>>, opts: Arc<
         let mut queue_cache: Option<String> = None;   // latest ytm-queue payload
         let mut feed_cache: Option<String> = None;     // latest ytm-feed payload
         let mut pls_cache: Option<String> = None;      // latest ytm-playlists (library) payload
+        let mut cooldown: Vec<(String, Instant)> = Vec::new();   // auto-detected ports that did not answer hello
 
         // Image pipeline: a background thread fetches + resizes + packs RGB565 so the np/state
         // stream never stalls on the network; the worker just writes the ready bytes to the port.
@@ -115,7 +120,9 @@ pub fn start(rx: Receiver<Msg>, selected: Arc<Mutex<Option<String>>>, opts: Arc<
             {
                 if !*enabled.lock().unwrap() { drain(&rx); std::thread::sleep(Duration::from_secs(1)); continue; }
                 let sel = selected.lock().unwrap().clone();
-                if let Some(n) = sel.or_else(find_board) { break n; }
+                cooldown.retain(|(_, t)| t.elapsed() < PROBE_COOLDOWN);
+                let skip: Vec<String> = cooldown.iter().map(|(n, _)| n.clone()).collect();
+                if let Some(n) = sel.or_else(|| find_board(&skip)) { break n; }
                 drain(&rx);
                 std::thread::sleep(Duration::from_secs(2));
             };
@@ -135,7 +142,22 @@ pub fn start(rx: Receiver<Msg>, selected: Arc<Mutex<Option<String>>>, opts: Arc<
             };
 
             // 3. Handshake: announce ourselves, listen ~1s for the device's `sub`.
-            let profile = handshake(&mut *port);
+            // An explicitly chosen port keeps the default profile when the device stays silent. An
+            // auto-detected one is only kept if it answers, so another Espressif board (a dev
+            // target, a flasher) is released right away instead of being held.
+            let explicit = selected.lock().unwrap().is_some();
+            let profile = match handshake(&mut *port)
+            {
+                Some(p) => p,
+                None if explicit => Profile::default(),
+                None =>
+                {
+                    println!("[serial] {name} did not answer hello, releasing it");
+                    drop(port);
+                    cooldown.push((name, Instant::now()));
+                    continue;
+                }
+            };
             println!("[serial] profile queue={} feed={} playlist={} art={:?} thumb={:?}",
                      profile.queue, profile.feed, profile.playlist, profile.art, profile.thumb);
             drain(&rx);
@@ -202,8 +224,8 @@ pub fn start(rx: Receiver<Msg>, selected: Arc<Mutex<Option<String>>>, opts: Arc<
     });
 }
 
-// Sends `hello`, then reads lines for up to 1s looking for the device's `sub` reply.
-fn handshake(port: &mut dyn serialport::SerialPort) -> Profile
+// Sends `hello`, then reads lines for up to 1s looking for the device's `sub` reply. None = silent.
+fn handshake(port: &mut dyn serialport::SerialPort) -> Option<Profile>
 {
     let hello = "{\"t\":\"hello\",\"proto\":1,\"app\":\"TuneDeck\",\"frames\":[\"np\",\"queue\",\"feed\",\"playlist\",\"art\"]}\n";
     let _ = port.write_all(hello.as_bytes());
@@ -220,7 +242,7 @@ fn handshake(port: &mut dyn serialport::SerialPort) -> Profile
             {
                 if byte[0] == b'\n'
                 {
-                    if let Some(p) = parse_sub(&line) { return p; }
+                    if let Some(p) = parse_sub(&line) { return Some(p); }
                     line.clear();
                 }
                 else if byte[0] != b'\r' { line.push(byte[0]); }
@@ -228,7 +250,7 @@ fn handshake(port: &mut dyn serialport::SerialPort) -> Profile
             _ => {}   // timeout tick; keep waiting until the deadline
         }
     }
-    Profile::default()
+    None
 }
 
 fn parse_sub(line: &[u8]) -> Option<Profile>
